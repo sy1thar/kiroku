@@ -189,15 +189,29 @@ async def translate_missing_wave(db: Session, target_locale: str = "ru") -> tupl
         en_tr = next((t for t in m.translations if t.locale == "en"), None)
         if not ru_tr:
             continue
-        needs_title = not _has_cyrillic(ru_tr.title)
+        needs_title = (m.media_type != "game") and (not _has_cyrillic(ru_tr.title))
+        restore_game_title = (
+            m.media_type == "game"
+            and bool(m.canonical_title)
+            and ru_tr.title != m.canonical_title
+            and ru_tr.source != "manual"
+        )
         needs_syn = bool(en_tr and en_tr.synopsis and not _has_cyrillic(ru_tr.synopsis))
-        if needs_title or needs_syn:
-            media_tasks.append((m, ru_tr, en_tr, needs_title, needs_syn))
+        if needs_title or restore_game_title or needs_syn:
+            media_tasks.append((m, ru_tr, en_tr, needs_title, restore_game_title, needs_syn))
 
     sem = asyncio.Semaphore(10)
 
     async def _loc_m(entry):
-        m, _ru_tr, en_tr, needs_title, needs_syn = entry
+        m, ru_tr, en_tr, needs_title, restore_game_title, needs_syn = entry
+        if m.media_type == "game":
+            async with sem:
+                rs, rsrc = (
+                    await translate_text(clean_html_markup(en_tr.synopsis)[:1400], "ru")
+                    if (needs_syn and en_tr and en_tr.synopsis)
+                    else ("", ru_tr.source)
+                )
+            return (m.canonical_title if restore_game_title else ru_tr.title), rs, rsrc
         is_shiki_type = m.media_type in ("anime", "manga", "manhwa", "manhua", "novel")
         kind = "animes" if m.media_type == "anime" else "mangas"
         async with sem:
@@ -222,8 +236,10 @@ async def translate_missing_wave(db: Session, target_locale: str = "ru") -> tupl
 
     if media_tasks:
         m_results = await asyncio.gather(*[_loc_m(entry) for entry in media_tasks])
-        for (m, ru_tr, _en_tr, needs_title, needs_syn), (rt, rs, rsrc) in zip(media_tasks, m_results):
-            if needs_title and rt and _has_cyrillic(rt):
+        for (m, ru_tr, _en_tr, needs_title, restore_game_title, needs_syn), (rt, rs, rsrc) in zip(media_tasks, m_results):
+            if restore_game_title and m.canonical_title:
+                ru_tr.title = m.canonical_title
+            elif needs_title and rt and _has_cyrillic(rt):
                 ru_tr.title = rt
             if needs_syn and rs and _has_cyrillic(rs):
                 ru_tr.synopsis = rs
@@ -551,10 +567,22 @@ async def repair_translations_wave(db: Session, offset: int = 0, limit: int = 25
         en_tr = next((t for t in m.translations if t.locale == "en"), None)
         if not ru_tr:
             return None
+        needs_syn = bool(en_tr and en_tr.synopsis and not _has_cyrillic(ru_tr.synopsis))
+        if m.media_type == "game":
+            restore_title = bool(m.canonical_title) and (ru_tr.title != m.canonical_title) and (ru_tr.source != "manual")
+            if not restore_title and not needs_syn:
+                return None
+            new_t = m.canonical_title if restore_title else ru_tr.title
+            async with sem:
+                ns, nsrc = (
+                    await translate_text(clean_html_markup(en_tr.synopsis)[:1400], "ru")
+                    if (needs_syn and en_tr and en_tr.synopsis)
+                    else (ru_tr.synopsis, ru_tr.source)
+                )
+            return (m, ru_tr, new_t, ns, nsrc)
         is_shiki_type = m.media_type in ("anime", "manga", "manhwa", "manhua", "novel")
         has_cy = _has_cyrillic(ru_tr.title)
         absurd_shiki = len(ru_tr.title or "") > (len(m.canonical_title or "") * 2.3 + 25)
-        needs_syn = bool(en_tr and en_tr.synopsis and not _has_cyrillic(ru_tr.synopsis))
         should_verify_shiki = is_shiki_type and (
             (not has_cy)
             or (m.media_type in ("manga", "manhwa", "manhua", "novel"))
@@ -601,9 +629,13 @@ async def repair_translations_wave(db: Session, offset: int = 0, limit: int = 25
     for fx in fixes:
         if not fx:
             continue
-        _m, ru_tr, new_t, new_s, new_src = fx
+        m_obj, ru_tr, new_t, new_s, new_src = fx
         updated = False
-        if new_t and _has_cyrillic(new_t) and new_t != ru_tr.title:
+        if m_obj.media_type == "game":
+            if new_t and new_t != ru_tr.title and ru_tr.source != "manual":
+                ru_tr.title = new_t
+                updated = True
+        elif new_t and _has_cyrillic(new_t) and new_t != ru_tr.title:
             ru_tr.title = new_t
             updated = True
         if new_s and _has_cyrillic(new_s) and new_s != ru_tr.synopsis:

@@ -869,3 +869,101 @@ def test_turbo_loop_api_multi_provider_parallel_and_auto_translate(client, monke
     job_ids = {j["job_id"] for j in status["jobs"]}
     assert "titles" in job_ids
     assert "translate" in job_ids
+
+
+def test_games_keep_original_titles_but_translate_synopses_and_characters(monkeypatch):
+    import asyncio
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.database import Base
+    from app.models import Character, Media, MediaTranslation
+    from app.services.importers.base import upsert_character_from_external, upsert_media_from_external
+    from app.services.loop_manager import repair_translations_wave, translate_missing_wave
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        future=True,
+    )
+    SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    async def fake_tr(text, target="ru"):
+        return f"ПЕРЕВОД: {text}", "ai_draft"
+
+    async def noop_shiki_char(name):
+        return ""
+
+    monkeypatch.setattr("app.services.importers.base.translate_text", fake_tr)
+    monkeypatch.setattr("app.services.importers.base.fetch_shikimori_character_ru", noop_shiki_char)
+    monkeypatch.setattr("app.services.loop_manager.translate_text", fake_tr)
+    monkeypatch.setattr("app.services.loop_manager.fetch_shikimori_character_ru", noop_shiki_char)
+
+    async def run():
+        with SessionLocal() as db:
+            # 1) Direct game upsert in RU: keeps English title, translates synopsis & character
+            g1 = await upsert_media_from_external(
+                db,
+                provider="steam",
+                external_id="367520",
+                external_url="https://store.steampowered.com/app/367520",
+                media_type="game",
+                canonical_title="Hollow Knight",
+                synopsis_en="Forge your own path in Hallownest.",
+                target_locale="ru",
+            )
+            c1 = await upsert_character_from_external(
+                db,
+                provider="igdb",
+                external_id="9001",
+                external_url="https://www.igdb.com/characters/hornet",
+                canonical_name="Hornet",
+                bio_en="Princess protector of Hallownest.",
+                media_id=g1.id,
+                role="main",
+                target_locale="ru",
+            )
+            db.commit()
+
+            g1_ru = next(t for t in g1.translations if t.locale == "ru")
+            assert g1_ru.title == "Hollow Knight"
+            assert g1_ru.synopsis.startswith("ПЕРЕВОД:")
+
+            c1_ru = next(t for t in c1.translations if t.locale == "ru")
+            assert c1_ru.name.startswith("ПЕРЕВОД:")
+            assert c1_ru.bio.startswith("ПЕРЕВОД:")
+
+            # 2) Simulate an older game that previously got its title translated into Russian
+            g2 = Media(slug="terraria-test-game", media_type="game", canonical_title="Terraria", popularity=1000)
+            db.add(g2)
+            db.flush()
+            db.add(MediaTranslation(media_id=g2.id, locale="en", title="Terraria", synopsis="Dig, fight, explore!", source="api_raw"))
+            db.add(MediaTranslation(media_id=g2.id, locale="ru", title="Террария", synopsis="", source="ai_draft"))
+            db.commit()
+
+            # repair_translations_wave restores original title AND translates synopsis
+            _scanned, fixed = await repair_translations_wave(db, offset=0, limit=50)
+            assert fixed >= 1
+            db.refresh(g2)
+            g2_ru = next(t for t in g2.translations if t.locale == "ru")
+            assert g2_ru.title == "Terraria"
+            assert g2_ru.synopsis.startswith("ПЕРЕВОД:")
+
+            # 3) translate_missing_wave never translates game titles either
+            g3 = Media(slug="celeste-test-game", media_type="game", canonical_title="Celeste", popularity=900)
+            db.add(g3)
+            db.flush()
+            db.add(MediaTranslation(media_id=g3.id, locale="en", title="Celeste", synopsis="Help Madeline survive.", source="api_raw"))
+            db.add(MediaTranslation(media_id=g3.id, locale="ru", title="Celeste", synopsis="", source="api_raw"))
+            db.commit()
+
+            m_cnt, _c_cnt = await translate_missing_wave(db, target_locale="ru")
+            assert m_cnt >= 1
+            db.refresh(g3)
+            g3_ru = next(t for t in g3.translations if t.locale == "ru")
+            assert g3_ru.title == "Celeste"
+            assert g3_ru.synopsis.startswith("ПЕРЕВОД:")
+
+    asyncio.run(run())

@@ -65,10 +65,8 @@ async def import_from_igdb(db: Session, query: str, limit: int = 5, locale: str 
         if locale != "ru":
             return t, ""
         cd = clean_html_markup(d)[:1000]
-        tc = translate_text(t, "ru") if t else asyncio.sleep(0, result=("", "api_raw"))
-        dc = translate_text(cd, "ru") if cd else asyncio.sleep(0, result=("", "api_raw"))
-        (rt, _), (rd, _) = await asyncio.gather(tc, dc)
-        return (rt or t), rd
+        rd, _ = await translate_text(cd, "ru") if cd else ("", "api_raw")
+        return t, rd
 
     game_locs = await asyncio.gather(*[_loc(g.get("name") or "Untitled Game", g.get("summary") or "") for g in games])
 

@@ -215,9 +215,12 @@ async def upsert_media_from_external(
     _ensure_media_translation(db, media.id, "en", clean_title, clean_en, "api_raw")
 
     if target_locale == "ru" and not skip_translation:
-        resolved_title_ru = title_ru.strip()
-        if not resolved_title_ru:
-            resolved_title_ru, _ = await translate_text(clean_title, "ru")
+        if media_type == "game":
+            resolved_title_ru = clean_title
+        else:
+            resolved_title_ru = title_ru.strip()
+            if not resolved_title_ru:
+                resolved_title_ru, _ = await translate_text(clean_title, "ru")
 
         ru_synopsis = synopsis_ru.strip()
         ru_source = "community_verified" if ru_synopsis else "ai_draft"
@@ -237,7 +240,7 @@ async def upsert_media_from_external(
             db,
             media.id,
             "ru",
-            title_ru.strip() or clean_title,
+            clean_title if media_type == "game" else (title_ru.strip() or clean_title),
             synopsis_ru.strip(),
             "api_raw",
         )

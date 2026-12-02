@@ -12,7 +12,7 @@ from app.services.importers.base import (
     upsert_character_from_external,
     upsert_media_from_external,
 )
-from app.services.translation import fetch_wikipedia_ru, translate_text
+from app.services.translation import _has_cyrillic, fetch_wikipedia_ru, translate_text
 
 
 async def _translate_pair_if_needed(
@@ -21,11 +21,14 @@ async def _translate_pair_if_needed(
     locale: str,
     media_type: str = "",
 ) -> tuple[str, str]:
-    """Concurrently translate a title (using Wikipedia RU when available) and description for RU locale."""
+    """Concurrently translate a title (never games; using Wikipedia RU when available) and description for RU locale."""
     if locale != "ru":
         return title_en, ""
     clean_desc = clean_html_markup(desc_en)[:1200]
-    wiki_ru = await fetch_wikipedia_ru(title_en, media_type) if (title_en and media_type in ("series", "game", "vn")) else ""
+    if media_type == "game":
+        tr_d, _ = await translate_text(clean_desc, "ru") if clean_desc else ("", "api_raw")
+        return title_en, tr_d
+    wiki_ru = await fetch_wikipedia_ru(title_en, media_type) if (title_en and media_type in ("series", "vn")) else ""
     t_coro = asyncio.sleep(0, result=(wiki_ru, "community_verified")) if wiki_ru else (
         translate_text(title_en, "ru") if title_en else asyncio.sleep(0, result=("", "api_raw"))
     )
@@ -378,9 +381,9 @@ async def import_batch_from_games(
                 unit_label="hr",
                 genres=genres or ["Action", "PC Game"],
                 platforms=["PC"],
-                synopsis_en=desc_text if locale == "en" else "",
+                synopsis_en=desc_text if (locale == "en" or (desc_text and not _has_cyrillic(desc_text))) else "",
                 title_ru=canonical,
-                synopsis_ru=desc_text if locale == "ru" else "",
+                synopsis_ru=desc_text if (locale == "ru" and _has_cyrillic(desc_text)) else "",
                 target_locale=locale,
                 skip_translation=True,
             )

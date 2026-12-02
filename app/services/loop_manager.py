@@ -271,11 +271,115 @@ async def translate_missing_wave(db: Session, target_locale: str = "ru") -> tupl
     return fixed_media, fixed_chars
 
 
-async def _run_titles_loop(state: LoopState, categories: list[str], batch_size: int, max_items: int, delay_ms: int, locale: str) -> None:
+_PROVIDER_BY_CATEGORY = {
+    "anime": "anilist",
+    "manga": "anilist",
+    "manhwa": "anilist",
+    "manhua": "anilist",
+    "novel": "anilist",
+    "game": "steam",
+    "vn": "vndb",
+    "series": "tvmaze",
+}
+
+
+async def _run_titles_loop(
+    state: LoopState,
+    categories: list[str],
+    batch_size: int,
+    max_items: int,
+    delay_ms: int,
+    locale: str,
+    turbo: bool = False,
+) -> None:
     cats = list(categories) if categories else list(MEDIA_TYPE_LABELS.keys())
     active_cats = list(cats)
     empty_streaks = {c: 0 for c in active_cats}
     total_cats = len(active_cats)
+
+    async def _fetch_cat(c_key: str):
+        async def _step():
+            db, gen = _open_session()
+            try:
+                return await run_batch_import(db, category=c_key, count=batch_size, locale=locale, turbo=turbo)
+            finally:
+                _close_session(db, gen)
+
+        return await _with_retry(state, _step)
+
+    def _apply_cat_result(c_key: str, res: dict) -> None:
+        label = MEDIA_TYPE_LABELS.get(c_key, {}).get(locale, c_key)
+        added = int(res.get("imported_count") or 0)
+        state.added_total += added
+        state.cursors[c_key] = int(res.get("next_page") or 1)
+        state.current_label = f"{label} · {'стр.' if locale == 'ru' else 'p.'} {res.get('page_imported')}"
+        if res.get("items"):
+            state.last_items = res["items"]
+        empty_streaks[c_key] = 0 if added > 0 else empty_streaks[c_key] + 1
+        state.log(
+            f"[{label} · {'стр.' if locale == 'ru' else 'p.'} {res.get('page_imported')}] +{added}",
+            "ok" if added > 0 else "muted",
+        )
+        if not res.get("has_next_page") or empty_streaks[c_key] >= 20:
+            state.log(f"[{label}] {'категория завершена' if locale == 'ru' else 'finished'}", "info")
+            if c_key in active_cats:
+                active_cats.remove(c_key)
+
+    def _update_progress() -> None:
+        if max_items > 0:
+            state.progress_pct = min(100, int((state.added_total / max_items) * 100))
+        elif total_cats > 0:
+            done_cats = total_cats - len(active_cats)
+            state.progress_pct = min(99, max(5, int((done_cats / total_cats) * 100) or min(90, state.wave * 4)))
+
+    if turbo:
+        while active_cats and not state.stop_requested:
+            if max_items > 0 and state.added_total >= max_items:
+                state.stop_requested = True
+                break
+
+            seen_providers: set[str] = set()
+            round_cats: list[str] = []
+            for cat in list(active_cats):
+                prov = _PROVIDER_BY_CATEGORY.get(cat, cat)
+                if prov in seen_providers:
+                    continue
+                seen_providers.add(prov)
+                round_cats.append(cat)
+
+            state.wave += 1
+            labels = [MEDIA_TYPE_LABELS.get(c, {}).get(locale, c) for c in round_cats]
+            state.current_label = f"🚀 Турбо ({len(round_cats)}): {', '.join(labels)}"
+
+            results = await asyncio.gather(*[_fetch_cat(c) for c in round_cats], return_exceptions=True)
+            round_errors = []
+            for cat, res in zip(round_cats, results):
+                # Rotate processed category to the back so AniList types advance evenly.
+                if cat in active_cats:
+                    active_cats.remove(cat)
+                    active_cats.append(cat)
+                if isinstance(res, Exception):
+                    round_errors.append(res)
+                    label = MEDIA_TYPE_LABELS.get(cat, {}).get(locale, cat)
+                    state.log(f"[{label}] ошибка: {res}", "warn")
+                    empty_streaks[cat] += 1
+                    if empty_streaks[cat] >= 6 and cat in active_cats:
+                        active_cats.remove(cat)
+                    continue
+                if res is None:
+                    continue
+                _apply_cat_result(cat, res)
+
+            if len(round_errors) == len(round_cats) and round_errors:
+                raise round_errors[0]
+
+            _update_progress()
+            if max_items > 0 and state.added_total >= max_items:
+                state.stop_requested = True
+                break
+            if delay_ms > 0 and not state.stop_requested and active_cats:
+                await _sleep_interruptible(state, delay_ms / 1000.0)
+        return
 
     while active_cats and not state.stop_requested:
         for cat in list(active_cats):
@@ -289,38 +393,12 @@ async def _run_titles_loop(state: LoopState, categories: list[str], batch_size: 
             state.wave += 1
             state.current_label = f"{label}"
 
-            async def _step(c_key: str = cat):
-                db, gen = _open_session()
-                try:
-                    return await run_batch_import(db, category=c_key, count=batch_size, locale=locale)
-                finally:
-                    _close_session(db, gen)
-
-            res = await _with_retry(state, _step)
+            res = await _fetch_cat(cat)
             if res is None or state.stop_requested:
                 break
 
-            added = int(res.get("imported_count") or 0)
-            state.added_total += added
-            state.cursors[cat] = int(res.get("next_page") or 1)
-            state.current_label = f"{label} · {'стр.' if locale == 'ru' else 'p.'} {res.get('page_imported')}"
-            if res.get("items"):
-                state.last_items = res["items"]
-            empty_streaks[cat] = 0 if added > 0 else empty_streaks[cat] + 1
-            state.log(
-                f"[{label} · {'стр.' if locale == 'ru' else 'p.'} {res.get('page_imported')}] +{added}",
-                "ok" if added > 0 else "muted",
-            )
-
-            if not res.get("has_next_page") or empty_streaks[cat] >= 20:
-                state.log(f"[{label}] {'категория завершена' if locale == 'ru' else 'finished'}", "info")
-                active_cats.remove(cat)
-
-            if max_items > 0:
-                state.progress_pct = min(100, int((state.added_total / max_items) * 100))
-            elif total_cats > 0:
-                done_cats = total_cats - len(active_cats)
-                state.progress_pct = min(99, max(5, int((done_cats / total_cats) * 100) or min(90, state.wave * 4)))
+            _apply_cat_result(cat, res)
+            _update_progress()
 
             if delay_ms > 0 and not state.stop_requested:
                 await _sleep_interruptible(state, delay_ms / 1000.0)
@@ -334,6 +412,7 @@ async def _run_characters_loop(
     max_items: int,
     delay_ms: int,
     locale: str,
+    turbo: bool = False,
 ) -> None:
     db, gen = _open_session()
     try:
@@ -393,6 +472,7 @@ async def _run_characters_loop(
                         count=batch_size,
                         locale=locale,
                         start_page=cur_p,
+                        turbo=turbo,
                     )
                 finally:
                     _close_session(sdb, sgen)
@@ -438,6 +518,10 @@ async def _run_translate_loop(state: LoopState, locale: str, delay_ms: int) -> N
         state.added_total += m_cnt + c_cnt
         state.log(f"Волна #{state.wave}: тайтлов +{m_cnt}, персов +{c_cnt}", "ok" if (m_cnt + c_cnt) else "muted")
         if m_cnt == 0 and c_cnt == 0:
+            has_active_importer = any(k != "translate" and j.active for k, j in _JOBS.items())
+            if has_active_importer:
+                await _sleep_interruptible(state, 1.5)
+                continue
             state.progress_pct = 100
             break
         if delay_ms > 0:
@@ -599,12 +683,13 @@ async def _execute_job(
     max_items: int,
     delay_ms: int,
     locale: str,
+    turbo: bool = False,
 ) -> None:
     try:
         if kind == "titles":
-            await _run_titles_loop(state, categories, batch_size, max_items, delay_ms, locale)
+            await _run_titles_loop(state, categories, batch_size, max_items, delay_ms, locale, turbo=turbo)
         elif kind in ("characters_all", "media_characters"):
-            await _run_characters_loop(state, categories, media_id, batch_size, max_items, delay_ms, locale)
+            await _run_characters_loop(state, categories, media_id, batch_size, max_items, delay_ms, locale, turbo=turbo)
         elif kind == "translate":
             await _run_translate_loop(state, locale, delay_ms)
         elif kind == "repair":
@@ -629,6 +714,7 @@ def start_background_loop(
     max_items: int,
     delay_ms: int,
     locale: str,
+    turbo: bool = False,
 ) -> dict:
     if kind == "media_characters" and media_id is not None:
         job_id = f"media_characters:{media_id}"
@@ -646,7 +732,7 @@ def start_background_loop(
         status="running",
         kind=kind,
         locale=locale,
-        current_label="Запуск..." if locale == "ru" else "Starting...",
+        current_label=("🚀 Турбо-запуск..." if turbo else "Запуск...") if locale == "ru" else ("🚀 Turbo start..." if turbo else "Starting..."),
         wave=0,
         added_total=0,
         max_items=max_items,
@@ -655,6 +741,21 @@ def start_background_loop(
     )
     _JOBS[job_id] = state
     _TASKS[job_id] = asyncio.create_task(
-        _execute_job(state, kind, categories, media_id, batch_size, max_items, delay_ms, locale)
+        _execute_job(state, kind, categories, media_id, batch_size, max_items, delay_ms, locale, turbo=turbo)
     )
+
+    if turbo and locale == "ru" and kind in ("titles", "characters_all", "media_characters"):
+        tr_job = _JOBS.get("translate")
+        if not (tr_job and tr_job.active):
+            start_background_loop(
+                kind="translate",
+                categories=[],
+                media_id=None,
+                batch_size=25,
+                max_items=0,
+                delay_ms=max(delay_ms, 800),
+                locale=locale,
+                turbo=False,
+            )
+
     return state.to_dict()

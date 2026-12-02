@@ -1,6 +1,9 @@
+import asyncio
 import re
+import weakref
 from datetime import datetime, timezone
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.i18n import slugify
@@ -69,6 +72,19 @@ def clean_html_markup(text: str | None) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+_DB_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def get_db_write_lock() -> asyncio.Lock:
+    """Loop-scoped lock to serialize brief DB upsert sections across parallel HTTP workers."""
+    loop = asyncio.get_running_loop()
+    lock = _DB_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DB_LOCKS[loop] = lock
+    return lock
+
+
 def normalize_gender(raw: str | None) -> str:
     """Normalize verbose upstream gender descriptions (e.g. AniList free-text) into canonical keys."""
     s = (raw or "").strip().lower()
@@ -120,12 +136,19 @@ async def upsert_media_from_external(
     title_ru: str = "",
     synopsis_ru: str = "",
     target_locale: str = "ru",
+    skip_translation: bool = False,
 ) -> Media:
+    clean_provider = (provider or "external").strip()[:30]
+    clean_ext_id = str(external_id).strip()[:120]
+    clean_title = (canonical_title or "").strip() or "Untitled"
+    clean_genres = [str(g).strip() for g in (genres or []) if g and str(g).strip()][:12]
+    clean_platforms = [str(p).strip() for p in (platforms or []) if p and str(p).strip()][:12]
+
     mapping = db.scalar(
         select(ExternalMapping).where(
             ExternalMapping.entity_type == "media",
-            ExternalMapping.provider == provider,
-            ExternalMapping.external_id == str(external_id),
+            ExternalMapping.provider == clean_provider,
+            ExternalMapping.external_id == clean_ext_id,
         )
     )
 
@@ -134,54 +157,67 @@ async def upsert_media_from_external(
         media = db.get(Media, mapping.entity_id)
 
     if not media:
-        slug = _unique_slug(db, Media, slugify(canonical_title))
+        slug = _unique_slug(db, Media, slugify(clean_title))
         media = Media(
             slug=slug,
-            media_type=media_type,
-            canonical_title=canonical_title,
-            native_title=native_title,
+            media_type=(media_type or "anime").strip()[:30],
+            canonical_title=clean_title,
+            native_title=(native_title or "").strip(),
             release_year=release_year,
-            status=status,
-            rating=rating,
-            popularity=popularity,
-            cover_url=cover_url,
-            banner_url=banner_url,
+            status=(status or "completed").strip()[:30],
+            rating=rating or 0.0,
+            popularity=popularity or 0,
+            cover_url=(cover_url or "").strip(),
+            banner_url=(banner_url or "").strip(),
             total_units=total_units,
-            unit_label=unit_label,
-            genres=genres or [],
-            platforms=platforms or [],
+            unit_label=(unit_label or "ep").strip()[:16],
+            genres=clean_genres,
+            platforms=clean_platforms,
         )
-        db.add(media)
-        db.flush()
-
-        db.add(
-            ExternalMapping(
-                entity_type="media",
-                entity_id=media.id,
-                provider=provider,
-                external_id=str(external_id),
-                external_url=external_url,
+        try:
+            with db.begin_nested():
+                db.add(media)
+                db.flush()
+                db.add(
+                    ExternalMapping(
+                        entity_type="media",
+                        entity_id=media.id,
+                        provider=clean_provider,
+                        external_id=clean_ext_id,
+                        external_url=(external_url or "").strip()[:500],
+                    )
+                )
+                db.flush()
+        except IntegrityError:
+            mapping = db.scalar(
+                select(ExternalMapping).where(
+                    ExternalMapping.entity_type == "media",
+                    ExternalMapping.provider == clean_provider,
+                    ExternalMapping.external_id == clean_ext_id,
+                )
             )
-        )
+            media = db.get(Media, mapping.entity_id) if mapping else None
+            if not media:
+                raise
     else:
         media.rating = rating or media.rating
         media.popularity = popularity or media.popularity
         if cover_url:
-            media.cover_url = cover_url
+            media.cover_url = cover_url.strip()
         if banner_url:
-            media.banner_url = banner_url
-        if genres:
-            media.genres = genres
+            media.banner_url = banner_url.strip()
+        if clean_genres:
+            media.genres = clean_genres
         if mapping:
             mapping.last_synced_at = datetime.now(timezone.utc)
 
     clean_en = clean_html_markup(synopsis_en)
-    _ensure_media_translation(db, media.id, "en", canonical_title, clean_en, "api_raw")
+    _ensure_media_translation(db, media.id, "en", clean_title, clean_en, "api_raw")
 
-    if target_locale == "ru":
+    if target_locale == "ru" and not skip_translation:
         resolved_title_ru = title_ru.strip()
         if not resolved_title_ru:
-            resolved_title_ru, _ = await translate_text(canonical_title, "ru")
+            resolved_title_ru, _ = await translate_text(clean_title, "ru")
 
         ru_synopsis = synopsis_ru.strip()
         ru_source = "community_verified" if ru_synopsis else "ai_draft"
@@ -192,7 +228,7 @@ async def upsert_media_from_external(
             db,
             media.id,
             "ru",
-            resolved_title_ru or canonical_title,
+            resolved_title_ru or clean_title,
             ru_synopsis,
             ru_source,
         )
@@ -201,7 +237,7 @@ async def upsert_media_from_external(
             db,
             media.id,
             "ru",
-            title_ru.strip() or canonical_title,
+            title_ru.strip() or clean_title,
             synopsis_ru.strip(),
             "api_raw",
         )
@@ -258,16 +294,21 @@ async def upsert_character_from_external(
     bio_ru: str = "",
     translate_bio: bool = True,
     target_locale: str = "ru",
+    skip_translation: bool = False,
     popularity: int = 0,
     media_id: int | None = None,
     role: str = "supporting",
     voice_actor: str = "",
 ) -> Character:
+    clean_provider = (provider or "external").strip()[:30]
+    clean_ext_id = str(external_id).strip()[:120]
+    clean_name = (canonical_name or "").strip() or "Unknown"
+
     mapping = db.scalar(
         select(ExternalMapping).where(
             ExternalMapping.entity_type == "character",
-            ExternalMapping.provider == provider,
-            ExternalMapping.external_id == str(external_id),
+            ExternalMapping.provider == clean_provider,
+            ExternalMapping.external_id == clean_ext_id,
         )
     )
     character: Character | None = db.get(Character, mapping.entity_id) if mapping else None
@@ -278,32 +319,46 @@ async def upsert_character_from_external(
     clean_role = (role or "supporting").strip().lower()[:30]
 
     if not character:
-        slug = _unique_slug(db, Character, slugify(canonical_name))
+        slug = _unique_slug(db, Character, slugify(clean_name))
         character = Character(
             slug=slug,
-            canonical_name=canonical_name,
-            native_name=native_name,
+            canonical_name=clean_name,
+            native_name=(native_name or "").strip(),
             gender=clean_gender,
             hair_color=clean_hair,
             eye_color=clean_eye,
-            image_url=image_url,
-            popularity=popularity,
+            image_url=(image_url or "").strip(),
+            popularity=popularity or 0,
         )
-        db.add(character)
-        db.flush()
-        db.add(
-            ExternalMapping(
-                entity_type="character",
-                entity_id=character.id,
-                provider=provider,
-                external_id=str(external_id),
-                external_url=external_url,
+        try:
+            with db.begin_nested():
+                db.add(character)
+                db.flush()
+                db.add(
+                    ExternalMapping(
+                        entity_type="character",
+                        entity_id=character.id,
+                        provider=clean_provider,
+                        external_id=clean_ext_id,
+                        external_url=(external_url or "").strip()[:500],
+                    )
+                )
+                db.flush()
+        except IntegrityError:
+            mapping = db.scalar(
+                select(ExternalMapping).where(
+                    ExternalMapping.entity_type == "character",
+                    ExternalMapping.provider == clean_provider,
+                    ExternalMapping.external_id == clean_ext_id,
+                )
             )
-        )
+            character = db.get(Character, mapping.entity_id) if mapping else None
+            if not character:
+                raise
     else:
         if image_url and not character.image_url:
-            character.image_url = image_url
-        if popularity > character.popularity:
+            character.image_url = image_url.strip()
+        if popularity and popularity > character.popularity:
             character.popularity = popularity
 
     clean_bio = clean_html_markup(bio_en)
@@ -314,14 +369,14 @@ async def upsert_character_from_external(
         if character.eye_color == "unknown" and inferred_eyes != "unknown":
             character.eye_color = inferred_eyes
 
-    _ensure_char_translation(db, character.id, "en", canonical_name, clean_bio, "api_raw")
+    _ensure_char_translation(db, character.id, "en", clean_name, clean_bio, "api_raw")
 
-    if target_locale == "ru":
+    if target_locale == "ru" and not skip_translation:
         resolved_name_ru = name_ru.strip()
         if not resolved_name_ru:
-            resolved_name_ru = await fetch_shikimori_character_ru(canonical_name)
+            resolved_name_ru = await fetch_shikimori_character_ru(clean_name)
         if not resolved_name_ru:
-            resolved_name_ru, _ = await translate_text(canonical_name, "ru")
+            resolved_name_ru, _ = await translate_text(clean_name, "ru")
 
         if bio_ru.strip():
             ru_bio, ru_source = bio_ru.strip(), "ai_draft"
@@ -333,7 +388,7 @@ async def upsert_character_from_external(
             db,
             character.id,
             "ru",
-            resolved_name_ru or canonical_name,
+            resolved_name_ru or clean_name,
             ru_bio,
             ru_source,
         )
@@ -342,7 +397,7 @@ async def upsert_character_from_external(
             db,
             character.id,
             "ru",
-            name_ru.strip() or canonical_name,
+            name_ru.strip() or clean_name,
             bio_ru.strip(),
             "api_raw",
         )
@@ -355,15 +410,20 @@ async def upsert_character_from_external(
             )
         )
         if not link:
-            db.add(
-                MediaCharacter(
-                    media_id=media_id,
-                    character_id=character.id,
-                    role=clean_role,
-                    voice_actor=(voice_actor or "").strip(),
-                    local_image_url=image_url,
-                )
-            )
+            try:
+                with db.begin_nested():
+                    db.add(
+                        MediaCharacter(
+                            media_id=media_id,
+                            character_id=character.id,
+                            role=clean_role,
+                            voice_actor=(voice_actor or "").strip(),
+                            local_image_url=(image_url or "").strip(),
+                        )
+                    )
+                    db.flush()
+            except IntegrityError:
+                pass
     db.flush()
     return character
 

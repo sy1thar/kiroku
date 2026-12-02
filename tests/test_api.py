@@ -768,3 +768,104 @@ def test_shikimori_similarity_guard_and_long_title_safety(client: TestClient, mo
         assert fushi.gender == "male"
     finally:
         db_gen.close()
+
+
+def test_turbo_loop_api_multi_provider_parallel_and_auto_translate(client, monkeypatch):
+    import asyncio
+    from sqlalchemy import select
+    from app.models import User
+    from app.services import loop_manager
+
+    # Ensure previous loop state from earlier tests doesn't interfere
+    loop_manager._JOBS.clear()
+    loop_manager._TASKS.clear()
+
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "turbotester", "email": "turbo@example.com", "password": "TestTurboPass1!"},
+    )
+    assert reg.status_code == 200
+
+    # Promote turbotester to admin using DB override
+    db_gen = app.dependency_overrides[get_db]()
+    db = next(db_gen)
+    try:
+        u = db.scalar(select(User).where(User.username == "turbotester"))
+        assert u is not None
+        u.role = "admin"
+        db.commit()
+    finally:
+        db_gen.close()
+
+    # Check HTML exposes Turbo controls (without extra preset buttons)
+    imp_html = client.get("/ru/import").text
+    assert 'id="loop-turbo-cb"' in imp_html
+    assert 'value="50"' in imp_html
+    assert 'id="cloop-turbo-cb"' in imp_html
+
+    # Verify _run_titles_loop(turbo=True) dispatches distinct providers concurrently and forwards turbo=True
+    active_concurrent = 0
+    max_concurrent = 0
+    calls = []
+
+    async def fake_batch(db_sess, *, category: str, count: int = 10, locale: str = "ru", turbo: bool = False):
+        nonlocal active_concurrent, max_concurrent
+        calls.append((category, count, locale, turbo))
+        active_concurrent += 1
+        max_concurrent = max(max_concurrent, active_concurrent)
+        await asyncio.sleep(0.03)
+        active_concurrent -= 1
+        return {
+            "category": category,
+            "page_imported": 1,
+            "next_page": 2,
+            "has_next_page": False,
+            "imported_count": count,
+            "items": [{"title": f"{category} item", "slug": f"{category}-item", "media_type": category, "characters_linked": 1}],
+        }
+
+    async def fake_tr_wave(db_sess, target_locale: str = "ru"):
+        return 0, 0
+
+    monkeypatch.setattr("app.services.loop_manager.run_batch_import", fake_batch)
+    monkeypatch.setattr("app.services.loop_manager.translate_missing_wave", fake_tr_wave)
+    loop_manager.set_loop_db_provider(app.dependency_overrides[get_db])
+
+    state = loop_manager.LoopState(job_id="titles", active=True, status="running", kind="titles", locale="ru")
+    asyncio.run(
+        loop_manager._run_titles_loop(
+            state,
+            categories=["anime", "game", "vn", "series"],
+            batch_size=50,
+            max_items=0,
+            delay_ms=0,
+            locale="ru",
+            turbo=True,
+        )
+    )
+    assert max_concurrent == 4
+    assert {(c[0], c[1], c[3]) for c in calls} == {
+        ("anime", 50, True),
+        ("game", 50, True),
+        ("vn", 50, True),
+        ("series", 50, True),
+    }
+
+    # Verify /api/admin/loop/start accepts batch_size=50 & turbo=True and auto-starts 'translate' job
+    resp = client.post(
+        "/api/admin/loop/start",
+        json={
+            "kind": "titles",
+            "categories": ["anime", "game", "vn", "series"],
+            "batch_size": 50,
+            "max_items": 200,
+            "delay_ms": 0,
+            "locale": "ru",
+            "turbo": True,
+        },
+    )
+    assert resp.status_code == 200
+    status = client.get("/api/admin/loop/status").json()
+    job_ids = {j["job_id"] for j in status["jobs"]}
+    assert "titles" in job_ids
+    assert "translate" in job_ids

@@ -454,7 +454,13 @@ async def api_import_batch(
     require_admin(request, db)
     loc = resolve_request_locale(request, db, payload.locale)
     try:
-        result = await run_batch_import(db, category=payload.category, count=payload.count, locale=loc)
+        result = await run_batch_import(
+            db,
+            category=payload.category,
+            count=payload.count,
+            locale=loc,
+            turbo=payload.turbo,
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Upstream API error: {exc}") from exc
     except ValueError as exc:
@@ -707,6 +713,7 @@ async def api_admin_loop_start(
             max_items=payload.max_items,
             delay_ms=payload.delay_ms,
             locale=loc,
+            turbo=payload.turbo,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -46,12 +46,13 @@
       {% endfor %}
     </div>
     <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:end; margin-bottom:12px;">
-      <div class="field-group" style="max-width:150px; margin:0;">
+      <div class="field-group" style="max-width:155px; margin:0;">
         <label>{{ "Размер волны" if locale == "ru" else "Batch size" }}</label>
-        <select id="loop-batch-size">
+        <select id="loop-batch-size" onchange="if(this.value==='50') document.getElementById('loop-turbo-cb').checked=true;">
           <option value="5">5</option>
           <option value="10" selected>10 ({{ "реком." if locale == "ru" else "rec." }})</option>
           <option value="15">15</option>
+          <option value="50">50 (🚀 {{ "Турбо" if locale == "ru" else "Turbo" }})</option>
         </select>
       </div>
       <div class="field-group" style="max-width:210px; margin:0;">
@@ -72,6 +73,10 @@
           <option value="1000">1.0s ({{ "бережно" if locale == "ru" else "safe" }})</option>
         </select>
       </div>
+      <label style="display:inline-flex; align-items:center; gap:6px; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); cursor:pointer; font-size:0.86rem;">
+        <input type="checkbox" id="loop-turbo-cb" />
+        <span>{{ "🚀 Турбо (4 источника сразу + перевод в фоне)" if locale == "ru" else "🚀 Turbo (4 providers at once + background translate)" }}</span>
+      </label>
       <div style="display:flex; gap:8px;">
         <button type="button" id="loop-start-btn" class="btn btn-primary" onclick="startTitlesAutoLoop()">{{ "▶ Запустить авто-цикл" if locale == "ru" else "▶ Start Auto-Loop" }}</button>
         <button type="button" id="loop-stop-btn" class="btn btn-secondary" style="display:none; color:#fda4af;" onclick="stopLoopKind('titles')">{{ "⏹ Стоп" if locale == "ru" else "⏹ Stop" }}</button>
@@ -116,12 +121,13 @@
         {% endfor %}
       </select>
     </div>
-    <div class="field-group" style="max-width:150px; margin:0;">
+    <div class="field-group" style="max-width:155px; margin:0;">
       <label>{{ "Размер волны" if locale == "ru" else "Batch size" }}</label>
-      <select id="cloop-batch-size">
+      <select id="cloop-batch-size" onchange="if(this.value==='50') document.getElementById('cloop-turbo-cb').checked=true;">
         <option value="10">10</option>
         <option value="15">15</option>
         <option value="20" selected>20 ({{ "быстро" if locale == "ru" else "fast" }})</option>
+        <option value="50">50 (🚀 {{ "Турбо" if locale == "ru" else "Turbo" }})</option>
       </select>
     </div>
     <div class="field-group" style="max-width:210px; margin:0;">
@@ -142,6 +148,10 @@
         <option value="1000">1.0s ({{ "бережно" if locale == "ru" else "safe" }})</option>
       </select>
     </div>
+    <label style="display:inline-flex; align-items:center; gap:6px; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); cursor:pointer; font-size:0.86rem;">
+      <input type="checkbox" id="cloop-turbo-cb" />
+      <span>{{ "🚀 Турбо (без ожидания перевода)" if locale == "ru" else "🚀 Turbo (skip inline translate)" }}</span>
+    </label>
     <div style="display:flex; gap:8px;">
       <button type="button" id="cloop-start-btn" class="btn btn-primary" onclick="startCharsAutoLoop()">{{ "▶ Запустить цикл персонажей" if locale == "ru" else "▶ Start Character Loop" }}</button>
       <button type="button" id="cloop-stop-btn" class="btn btn-secondary" style="display:none; color:#fda4af;" onclick="stopLoopKind('characters_all')">{{ "⏹ Стоп" if locale == "ru" else "⏹ Stop" }}</button>
@@ -306,6 +316,7 @@ async function startTitlesAutoLoop() {
     max_items: Number(document.getElementById("loop-max-items").value || 0),
     delay_ms: Number(document.getElementById("loop-delay-ms").value || 250),
     locale: IMPORT_LOCALE,
+    turbo: Boolean(document.getElementById("loop-turbo-cb") && document.getElementById("loop-turbo-cb").checked),
   });
   if (res && !res.ok) {
     txt.textContent = `⚠ ${(res.data && res.data.detail) || "Error starting loop"}`;
@@ -331,6 +342,7 @@ async function startCharsAutoLoop() {
     max_items: Number(document.getElementById("cloop-max-items").value || 0),
     delay_ms: Number(document.getElementById("cloop-delay-ms").value || 250),
     locale: IMPORT_LOCALE,
+    turbo: Boolean(document.getElementById("cloop-turbo-cb") && document.getElementById("cloop-turbo-cb").checked),
   });
   if (res && !res.ok) {
     txt.textContent = `⚠ ${(res.data && res.data.detail) || "Error starting loop"}`;

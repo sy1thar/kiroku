@@ -171,12 +171,39 @@ async def _with_retry(state: LoopState, coro_fn):
     return None
 
 
+_PRESERVED_SEED_GAME_SLUGS = {"the-witcher-3-wild-hunt", "elden-ring-game", "persona-5-royal-game"}
+
+
+def restore_all_game_titles(db: Session) -> int:
+    """Instantly reset all imported video game RU titles back to their original canonical titles."""
+    games = list(
+        db.scalars(
+            select(Media)
+            .where(Media.media_type == "game")
+            .options(selectinload(Media.translations))
+        ).all()
+    )
+    changed = 0
+    for m in games:
+        if not m.canonical_title or m.slug in _PRESERVED_SEED_GAME_SLUGS:
+            continue
+        ru_tr = next((t for t in m.translations if t.locale == "ru"), None)
+        if ru_tr and ru_tr.title != m.canonical_title and ru_tr.source != "manual":
+            ru_tr.title = m.canonical_title
+            changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
 async def translate_missing_wave(db: Session, target_locale: str = "ru") -> tuple[int, int]:
     """Run one fast concurrent wave localizing untranslated media & characters into target_locale."""
     fixed_media = 0
     fixed_chars = 0
     if target_locale != "ru":
         return 0, 0
+
+    fixed_media += restore_all_game_titles(db)
 
     media_rows = db.scalars(select(Media).options(selectinload(Media.translations))).all()
     media_tasks = []
@@ -546,6 +573,7 @@ async def _run_translate_loop(state: LoopState, locale: str, delay_ms: int) -> N
 
 async def repair_translations_wave(db: Session, offset: int = 0, limit: int = 25) -> tuple[int, int]:
     """Scan existing media rows (newest first so newly broken items repair immediately) and fix wrong/EN titles."""
+    changed = restore_all_game_titles(db) if offset == 0 else 0
     rows = list(
         db.scalars(
             select(Media)
@@ -556,12 +584,12 @@ async def repair_translations_wave(db: Session, offset: int = 0, limit: int = 25
         ).all()
     )
     if not rows:
-        return 0, 0
+        return 0, changed
 
     sem = asyncio.Semaphore(8)
 
     async def _check_fix(m: Media):
-        if m.slug in ("elden-ring-game", "persona-5-royal-game"):
+        if m.slug in _PRESERVED_SEED_GAME_SLUGS:
             return None
         ru_tr = next((t for t in m.translations if t.locale == "ru"), None)
         en_tr = next((t for t in m.translations if t.locale == "en"), None)
@@ -625,7 +653,6 @@ async def repair_translations_wave(db: Session, offset: int = 0, limit: int = 25
             return (m, ru_tr, nt, ns, nsrc)
 
     fixes = await asyncio.gather(*[_check_fix(m) for m in rows])
-    changed = 0
     for fx in fixes:
         if not fx:
             continue
@@ -677,6 +704,12 @@ async def run_startup_repair() -> None:
     offset = 0
     batch = 25
     try:
+        db, gen = _open_session()
+        try:
+            _STARTUP_REPAIR_STATUS["fixed_media"] += restore_all_game_titles(db)
+        finally:
+            _close_session(db, gen)
+
         while True:
             db, gen = _open_session()
             try:

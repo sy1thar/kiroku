@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.database import SessionLocal, init_db
 from app.routers import api, web
 from app.seed import seed_if_empty
-from app.services.loop_manager import run_startup_repair
+from app.services.loop_manager import restore_all_game_titles, run_startup_repair
 
 
 @asynccontextmanager
@@ -17,6 +17,7 @@ async def lifespan(_app: FastAPI):
     init_db()
     with SessionLocal() as db:
         seed_if_empty(db)
+        restore_all_game_titles(db)
     repair_task = None
     if get_settings().app_env == "production":
         repair_task = asyncio.create_task(run_startup_repair())
